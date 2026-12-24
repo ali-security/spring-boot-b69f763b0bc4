@@ -16,6 +16,7 @@
 
 package org.springframework.boot.actuate.autoconfigure.cloudfoundry.servlet;
 
+import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -47,8 +48,10 @@ import org.springframework.boot.actuate.endpoint.web.servlet.AbstractWebMvcEndpo
 import org.springframework.context.annotation.ImportRuntimeHints;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.ReflectionUtils;
 import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.servlet.mvc.method.RequestMappingInfo;
 import org.springframework.web.servlet.mvc.method.RequestMappingInfoHandlerMapping;
 
 /**
@@ -70,6 +73,13 @@ class CloudFoundryWebEndpointServletHandlerMapping extends AbstractWebMvcEndpoin
 
 	private final Collection<ExposableEndpoint<?>> allEndpoints;
 
+	private final EndpointMapping endpointMapping;
+
+	private final CorsConfiguration corsConfiguration;
+
+	private final Method catchAllMethod = ReflectionUtils.findMethod(CatchAllHandler.class, "handle",
+			HttpServletResponse.class);
+
 	CloudFoundryWebEndpointServletHandlerMapping(EndpointMapping endpointMapping,
 			Collection<ExposableWebEndpoint> endpoints, EndpointMediaTypes endpointMediaTypes,
 			CorsConfiguration corsConfiguration, CloudFoundrySecurityInterceptor securityInterceptor,
@@ -78,6 +88,36 @@ class CloudFoundryWebEndpointServletHandlerMapping extends AbstractWebMvcEndpoin
 		this.securityInterceptor = securityInterceptor;
 		this.linksResolver = new EndpointLinksResolver(allEndpoints);
 		this.allEndpoints = allEndpoints;
+		this.endpointMapping = endpointMapping;
+		this.corsConfiguration = corsConfiguration;
+	}
+
+	@Override
+	protected void initHandlerMethods() {
+		super.initHandlerMethods();
+		registerCatchAllMapping(HttpStatus.FORBIDDEN);
+	}
+
+	/**
+	 * Register a "catch all" handler for the rest of the Cloud Foundry actuator
+	 * namespace, ensuring that all requests beneath it are handled by this handler
+	 * mapping.
+	 * @param responseStatus the response status to use for handled requests
+	 */
+	private void registerCatchAllMapping(HttpStatus responseStatus) {
+		String subPath = this.endpointMapping.createSubPath("/**");
+		RequestMappingInfo.BuilderConfiguration config = new RequestMappingInfo.BuilderConfiguration();
+		config.setPatternParser(getPatternParser());
+		registerMapping(RequestMappingInfo.paths(subPath).options(config).build(),
+				new CatchAllHandler(responseStatus), this.catchAllMethod);
+	}
+
+	@Override
+	protected CorsConfiguration getCorsConfiguration(Object handler, HttpServletRequest request) {
+		// All mappings share the same CORS configuration. Use it even when a pre-flight
+		// request matches both an endpoint and the catch-all mapping, rather than the
+		// permissive configuration used for ambiguous pre-flight matches.
+		return this.corsConfiguration;
 	}
 
 	@Override
@@ -137,6 +177,24 @@ class CloudFoundryWebEndpointServletHandlerMapping extends AbstractWebMvcEndpoin
 	}
 
 	/**
+	 * Catch-all handler that always replies with a fixed HTTP status.
+	 */
+	private static final class CatchAllHandler {
+
+		private final HttpStatus responseStatus;
+
+		CatchAllHandler(HttpStatus responseStatus) {
+			this.responseStatus = responseStatus;
+		}
+
+		@Reflective
+		void handle(HttpServletResponse response) {
+			response.setStatus(this.responseStatus.value());
+		}
+
+	}
+
+	/**
 	 * {@link ServletWebOperation} wrapper to add security.
 	 */
 	private static class SecureServletWebOperation implements ServletWebOperation {
@@ -173,7 +231,7 @@ class CloudFoundryWebEndpointServletHandlerMapping extends AbstractWebMvcEndpoin
 
 		@Override
 		public void registerHints(RuntimeHints hints, ClassLoader classLoader) {
-			this.reflectiveRegistrar.registerRuntimeHints(hints, CloudFoundryLinksHandler.class);
+			this.reflectiveRegistrar.registerRuntimeHints(hints, CloudFoundryLinksHandler.class, CatchAllHandler.class);
 			this.bindingRegistrar.registerReflectionHints(hints.reflection(), Link.class);
 		}
 
