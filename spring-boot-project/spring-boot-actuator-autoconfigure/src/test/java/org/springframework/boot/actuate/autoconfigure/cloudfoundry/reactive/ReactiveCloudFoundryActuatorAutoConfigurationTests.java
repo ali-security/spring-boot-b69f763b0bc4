@@ -53,11 +53,15 @@ import org.springframework.boot.autoconfigure.security.reactive.ReactiveSecurity
 import org.springframework.boot.autoconfigure.web.reactive.WebFluxAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.reactive.function.client.WebClientAutoConfiguration;
 import org.springframework.boot.test.context.runner.ReactiveWebApplicationContextRunner;
+import org.springframework.boot.web.embedded.netty.NettyReactiveWebServerFactory;
 import org.springframework.boot.web.reactive.function.client.WebClientCustomizer;
+import org.springframework.boot.web.server.Ssl;
+import org.springframework.boot.web.server.WebServer;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.security.core.userdetails.MapReactiveUserDetailsService;
@@ -98,8 +102,13 @@ class ReactiveCloudFoundryActuatorAutoConfigurationTests {
 
 	private static final String BASE_PATH = "/cloudfoundryapplication";
 
+	private WebServer webServer;
+
 	@AfterEach
 	void close() {
+		if (this.webServer != null) {
+			this.webServer.stop();
+		}
 		HttpResources.reset();
 	}
 
@@ -296,7 +305,7 @@ class ReactiveCloudFoundryActuatorAutoConfigurationTests {
 						"cloudFoundrySecurityService");
 				WebClient webClient = (WebClient) ReflectionTestUtils.getField(interceptorSecurityService, "webClient");
 				webClient.get()
-					.uri("https://self-signed.badssl.com/")
+					.uri(getSelfSignedHttpsUrl())
 					.retrieve()
 					.toBodilessEntity()
 					.block(Duration.ofSeconds(30));
@@ -316,12 +325,30 @@ class ReactiveCloudFoundryActuatorAutoConfigurationTests {
 				WebClient webClient = (WebClient) ReflectionTestUtils.getField(interceptorSecurityService, "webClient");
 				assertThatExceptionOfType(RuntimeException.class)
 					.isThrownBy(() -> webClient.get()
-						.uri("https://self-signed.badssl.com/")
+						.uri(getSelfSignedHttpsUrl())
 						.retrieve()
 						.toBodilessEntity()
 						.block(Duration.ofSeconds(30)))
 					.withCauseInstanceOf(SSLException.class);
 			});
+	}
+
+	private String getSelfSignedHttpsUrl() {
+		// Local self-signed HTTPS server in place of the external self-signed.badssl.com
+		// host, which is unreachable or times out on sandboxed CI runners.
+		NettyReactiveWebServerFactory factory = new NettyReactiveWebServerFactory(0);
+		Ssl ssl = new Ssl();
+		ssl.setEnabled(true);
+		ssl.setKeyStore("classpath:test.jks");
+		ssl.setKeyStorePassword("secret");
+		ssl.setKeyPassword("password");
+		factory.setSsl(ssl);
+		this.webServer = factory.getWebServer((request, response) -> {
+			response.setStatusCode(HttpStatus.OK);
+			return response.setComplete();
+		});
+		this.webServer.start();
+		return "https://localhost:" + this.webServer.getPort() + "/";
 	}
 
 	private CloudFoundryWebFluxEndpointHandlerMapping getHandlerMapping(ApplicationContext context) {
